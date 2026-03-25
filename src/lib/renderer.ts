@@ -1,4 +1,4 @@
-import type { VisualMode } from '@/types';
+import type { SimParams, MouseState } from '@/types';
 import type { ParticleSimulation } from './simulation';
 
 // ── GLSL Sources ──────────────────────────────────────────────────────────────
@@ -44,7 +44,7 @@ const QUAD_FRAG = `
   void main() { gl_FragColor = u_color; }
 `;
 
-// Lines (connections)
+// Lines (connections + mouse circle)
 const LINE_VERT = `
   precision mediump float;
   attribute vec2  a_pos;
@@ -102,26 +102,25 @@ export class NovaRenderer {
   private W = 0;
   private H = 0;
 
-  // Programs
   private partProg: WebGLProgram;
   private quadProg: WebGLProgram;
   private lineProg: WebGLProgram;
 
-  // Particle buffers
-  private posBuf: WebGLBuffer;
-  private colBuf: WebGLBuffer;
+  private posBuf:  WebGLBuffer;
+  private colBuf:  WebGLBuffer;
   private sizeBuf: WebGLBuffer;
-
-  // Fade quad
   private quadBuf: WebGLBuffer;
 
-  // Line buffer (for connections mode)
-  private linePosArr = new Float32Array(0);
+  private linePosArr   = new Float32Array(0);
   private lineAlphaArr = new Float32Array(0);
-  private lineBuf: WebGLBuffer;
+  private lineBuf:      WebGLBuffer;
   private lineAlphaBuf: WebGLBuffer;
 
-  // Max connections to draw (perf cap)
+  // Circle overlay buffers (mouse radius indicator)
+  private readonly CIRCLE_SEGS = 64;
+  private circlePosArr   = new Float32Array(this.CIRCLE_SEGS * 2);
+  private circleAlphaArr = new Float32Array(this.CIRCLE_SEGS);
+
   private readonly MAX_CONNECTIONS = 15_000;
 
   constructor(canvas: HTMLCanvasElement) {
@@ -136,19 +135,21 @@ export class NovaRenderer {
     this.gl = gl;
 
     this.partProg = linkProgram(gl, PARTICLE_VERT, PARTICLE_FRAG);
-    this.quadProg = linkProgram(gl, QUAD_VERT, QUAD_FRAG);
-    this.lineProg = linkProgram(gl, LINE_VERT, LINE_FRAG);
+    this.quadProg = linkProgram(gl, QUAD_VERT,     QUAD_FRAG);
+    this.lineProg = linkProgram(gl, LINE_VERT,     LINE_FRAG);
 
-    // Allocate buffers (will be filled on first render)
     this.posBuf  = createBuffer(gl, new Float32Array(1), gl.STREAM_DRAW);
     this.colBuf  = createBuffer(gl, new Float32Array(1), gl.STREAM_DRAW);
     this.sizeBuf = createBuffer(gl, new Float32Array(1), gl.STREAM_DRAW);
     this.lineBuf       = createBuffer(gl, new Float32Array(1), gl.STREAM_DRAW);
     this.lineAlphaBuf  = createBuffer(gl, new Float32Array(1), gl.STREAM_DRAW);
 
-    // Full-screen quad: 2 triangles covering NDC [-1,1]
+    // Full-screen quad
     const q = new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]);
     this.quadBuf = createBuffer(gl, q, gl.STATIC_DRAW);
+
+    // Pre-fill circle alpha (constant dim ring)
+    this.circleAlphaArr.fill(0.18);
 
     gl.enable(gl.BLEND);
   }
@@ -164,43 +165,42 @@ export class NovaRenderer {
     gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
   }
 
-  // ── Main render ───────────────────────────────────────────────────────────
+  // ── Main render ────────────────────────────────────────────────────────────
 
-  render(sim: ParticleSimulation, visualMode: VisualMode, trailAlpha: number) {
+  render(sim: ParticleSimulation, params: SimParams, mouse: MouseState) {
     const { gl } = this;
     const n = sim.count;
     if (n === 0) return;
 
+    const { visualMode, trailLength, bgBrightness } = params;
+    const [br, bg, bb] = [bgBrightness * 0.2, bgBrightness * 0.2, bgBrightness * 0.5];
+
     if (visualMode === 'trails') {
-      // Fade previous frame instead of clear
-      this.drawFadeQuad(1 - trailAlpha);
+      this.drawFadeQuad(1 - trailLength, br, bg, bb);
     } else {
-      // Clear
-      gl.clearColor(0.02, 0.02, 0.05, 1);
+      gl.clearColor(br, bg, bb, 1);
       gl.clear(gl.COLOR_BUFFER_BIT);
     }
 
-    // Draw connections underneath particles
+    // Connections drawn underneath particles
     if (visualMode === 'connections') {
-      this.drawConnections(sim);
+      this.drawConnections(sim, params.connectionRadius);
     }
 
     // Blend mode
     if (visualMode === 'glow') {
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE); // Additive
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE); // additive
     } else {
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     }
 
-    // Upload position data (changes every frame)
+    // Upload particle data
     gl.bindBuffer(gl.ARRAY_BUFFER, this.posBuf);
     gl.bufferData(gl.ARRAY_BUFFER, sim.positions.subarray(0, n * 2), gl.STREAM_DRAW);
 
-    // Upload color data (may change every frame in velocity mode)
     gl.bindBuffer(gl.ARRAY_BUFFER, this.colBuf);
     gl.bufferData(gl.ARRAY_BUFFER, sim.colors.subarray(0, n * 4), gl.STREAM_DRAW);
 
-    // Upload sizes (changes rarely)
     gl.bindBuffer(gl.ARRAY_BUFFER, this.sizeBuf);
     gl.bufferData(gl.ARRAY_BUFFER, sim.sizes.subarray(0, n), gl.STREAM_DRAW);
 
@@ -219,16 +219,20 @@ export class NovaRenderer {
     if (visualMode === 'glow') {
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     }
+
+    // Mouse radius indicator
+    if (params.showMouseCircle && mouse.inside) {
+      this.drawMouseCircle(mouse.x, mouse.y, params.mouseRadius);
+    }
   }
 
-  private drawFadeQuad(alpha: number) {
+  // ── Private draw calls ────────────────────────────────────────────────────
+
+  private drawFadeQuad(alpha: number, r: number, g: number, b: number) {
     const { gl } = this;
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(this.quadProg);
-    gl.uniform4f(
-      gl.getUniformLocation(this.quadProg, 'u_color'),
-      0.02, 0.02, 0.05, alpha
-    );
+    gl.uniform4f(gl.getUniformLocation(this.quadProg, 'u_color'), r, g, b, alpha);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
     const loc = gl.getAttribLocation(this.quadProg, 'a_pos');
     gl.enableVertexAttribArray(loc);
@@ -236,13 +240,11 @@ export class NovaRenderer {
     gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
 
-  private drawConnections(sim: ParticleSimulation) {
+  private drawConnections(sim: ParticleSimulation, radius: number) {
     const { gl } = this;
     const n = sim.count;
-    const RADIUS = 80;
-    const RADIUS2 = RADIUS * RADIUS;
+    const R2 = radius * radius;
 
-    // Rebuild line list (capped for performance)
     const maxLines = this.MAX_CONNECTIONS;
     if (this.linePosArr.length < maxLines * 4) {
       this.linePosArr   = new Float32Array(maxLines * 4);
@@ -259,16 +261,15 @@ export class NovaRenderer {
         const dx = sim.positions[j * 2] - px;
         const dy = sim.positions[j * 2 + 1] - py;
         const d2 = dx * dx + dy * dy;
-        if (d2 < RADIUS2) {
-          const alpha = (1 - d2 / RADIUS2) * 0.4;
+        if (d2 < R2) {
+          const alpha = (1 - d2 / R2) * 0.4;
           const li = lineCount * 4;
           this.linePosArr[li]     = px;
           this.linePosArr[li + 1] = py;
           this.linePosArr[li + 2] = sim.positions[j * 2];
           this.linePosArr[li + 3] = sim.positions[j * 2 + 1];
           const ai = lineCount * 2;
-          this.lineAlphaArr[ai]     = alpha;
-          this.lineAlphaArr[ai + 1] = alpha;
+          this.lineAlphaArr[ai] = this.lineAlphaArr[ai + 1] = alpha;
           lineCount++;
         }
       }
@@ -280,7 +281,6 @@ export class NovaRenderer {
     gl.useProgram(this.lineProg);
     gl.uniform2f(gl.getUniformLocation(this.lineProg, 'u_res'), this.W, this.H);
 
-    // Pick a color from first particle
     const cr = sim.colors[0], cg = sim.colors[1], cb = sim.colors[2];
     gl.uniform3f(gl.getUniformLocation(this.lineProg, 'u_color'), cr, cg, cb);
 
@@ -295,6 +295,32 @@ export class NovaRenderer {
     gl.drawArrays(gl.LINES, 0, lineCount * 2);
   }
 
+  private drawMouseCircle(x: number, y: number, radius: number) {
+    const { gl } = this;
+    const segs = this.CIRCLE_SEGS;
+
+    for (let i = 0; i < segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      this.circlePosArr[i * 2]     = x + Math.cos(a) * radius;
+      this.circlePosArr[i * 2 + 1] = y + Math.sin(a) * radius;
+    }
+
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(this.lineProg);
+    gl.uniform2f(gl.getUniformLocation(this.lineProg, 'u_res'), this.W, this.H);
+    gl.uniform3f(gl.getUniformLocation(this.lineProg, 'u_color'), 1, 1, 1);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.lineBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, this.circlePosArr, gl.STREAM_DRAW);
+    this.bindAttr(this.lineProg, 'a_pos', this.lineBuf, 2);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.lineAlphaBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, this.circleAlphaArr, gl.STREAM_DRAW);
+    this.bindAttr(this.lineProg, 'a_alpha', this.lineAlphaBuf, 1);
+
+    gl.drawArrays(gl.LINE_LOOP, 0, segs);
+  }
+
   private bindAttr(prog: WebGLProgram, name: string, buf: WebGLBuffer, size: number) {
     const { gl } = this;
     const loc = gl.getAttribLocation(prog, name);
@@ -305,7 +331,6 @@ export class NovaRenderer {
   }
 
   exportPNG(): string {
-    // One more render with preserveDrawingBuffer workaround
     return (this.gl.canvas as HTMLCanvasElement).toDataURL('image/png');
   }
 }
